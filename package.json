@@ -1,0 +1,15 @@
+{
+  "name": "project-sense-os",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Project SENSE by Kritham Labs — Neural-Haptic Real-Time Analysis Platform",
+  "scripts": {
+    "dev": "concurrently -n API,UI -c blue,cyan \"npm run dev --prefix backend\" \"npm run dev --prefix frontend\"",
+    "build": "npm run build --prefix backend && npm run build --prefix frontend",
+    "install:all": "npm install && npm install --prefix backend && npm install --prefix frontend",
+    "typecheck": "npm run typecheck --prefix backend && npm run typecheck --prefix frontend"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}
