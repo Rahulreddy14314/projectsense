@@ -1,10 +1,18 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { apiClient } from '../services/apiClient';
+import {
+  ClientDspEngine,
+  ClientHapticEngine,
+  ClientSimulatorEngine,
+  clientArchiveStore,
+} from '../services/clientDsp';
 import { WebSerialBridge } from '../services/webSerialFallback';
 import { SenseWsClient } from '../services/wsClient';
 import {
   ActiveSessionState,
+  AuditCategory,
   AuditEvent,
+  AuditSeverity,
   BandValues,
   CalibrationProgressPayload,
   CalibrationStats,
@@ -166,11 +174,12 @@ export const SenseProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const pausedRef = useRef(false);
   const lastUiPushRef = useRef(0);
   const lastStateRef = useRef<string>('NOMINAL');
+  const lastSourceRef = useRef<string>('SIMULATOR');
   const webSerialActiveRef = useRef(false);
+  const wsConnectedRef = useRef(false);
   const configRef = useRef<SystemConfig>(DEFAULT_CONFIG);
   const calibrationRef = useRef<CalibrationStats>(DEFAULT_CALIBRATION);
   const estopRef = useRef(false);
-  const localSeqRef = useRef(0);
   const archiveOpenerRef = useRef<(() => void) | null>(null);
 
   const [instrumentTab, setInstrumentTab] = useState<InstrumentTab>('waves');
@@ -206,6 +215,9 @@ export const SenseProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const webSerialRef = useRef<WebSerialBridge | null>(null);
+  const clientHapticRef = useRef<ClientHapticEngine | null>(null);
+  const clientDspRef = useRef<ClientDspEngine | null>(null);
+  const clientSimRef = useRef<ClientSimulatorEngine | null>(null);
 
   const registerArchiveOpener = useCallback((fn: () => void) => {
     archiveOpenerRef.current = fn;
@@ -239,6 +251,27 @@ export const SenseProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  const pushLocalAudit = useCallback(
+    (
+      severity: AuditSeverity,
+      category: AuditCategory,
+      message: string,
+      details?: Record<string, unknown>,
+    ) => {
+      const evt: AuditEvent = {
+        id: `evt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: Date.now(),
+        severity,
+        category,
+        message,
+        details,
+      };
+      clientArchiveStore.appendEvent(evt);
+      setAuditLogs((prev) => [evt, ...prev].slice(0, 200));
+    },
+    [],
+  );
+
   const clearAuditLogs = useCallback(() => {
     setAuditLogs([]);
   }, []);
@@ -255,17 +288,23 @@ export const SenseProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (buf.length > RING_CAPACITY) {
         buf.shift();
       }
+      clientArchiveStore.appendFrame(frame);
     }
 
-    // Throttle React numeric readouts to ~16 Hz (62 ms)
     const now = performance.now();
     const stateChanged = frame.state !== lastStateRef.current;
-    if (stateChanged || now - lastUiPushRef.current >= 62) {
+    const sourceChanged = frame.source !== lastSourceRef.current;
+    if (stateChanged || sourceChanged || now - lastUiPushRef.current >= 62) {
       lastUiPushRef.current = now;
       lastStateRef.current = frame.state;
+      lastSourceRef.current = frame.source;
       setLatestFrame(frame);
       if (frame.activePreset) {
         setActivePreset(frame.activePreset);
+      }
+      const localRec = clientArchiveStore.getActiveState();
+      if (localRec.recording && !wsConnectedRef.current) {
+        setActiveSession(localRec);
       }
     }
   }, []);
@@ -282,17 +321,80 @@ export const SenseProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     estopRef.current = estopActive;
   }, [estopActive]);
 
+  // Client-side DSP + 50 Hz Simulator + Haptic fallback engines
+  useEffect(() => {
+    const haptic = new ClientHapticEngine({
+      onSerialCommand: (cmd) => {
+        if (webSerialActiveRef.current && webSerialRef.current) {
+          void webSerialRef.current.sendCommand(cmd);
+        }
+      },
+      onAuditEvent: pushLocalAudit,
+    });
+
+    const dsp = new ClientDspEngine(configRef.current, haptic, {
+      onAuditEvent: pushLocalAudit,
+      onCalibrationProgress: (payload) => {
+        setCalibrationProgress(payload);
+        if (payload.result) {
+          setCalibration(payload.result);
+          setConfig((prev) => ({ ...prev, betaThreshold: payload.result!.recommendedBetaThreshold }));
+          clientSimRef.current?.setBaselineAlpha(payload.result.baselineAlpha);
+        }
+      },
+    });
+
+    const sim = new ClientSimulatorEngine({
+      onSample: (sample) => {
+        if (wsConnectedRef.current || webSerialActiveRef.current) return;
+        const frame = dsp.processSample(sample);
+        pushFrameToRingAndUi(frame);
+      },
+      onAuditEvent: pushLocalAudit,
+    });
+
+    clientHapticRef.current = haptic;
+    clientDspRef.current = dsp;
+    clientSimRef.current = sim;
+
+    // Wait briefly so local `npm run dev` WebSocket connects before browser fallback starts
+    const bootTimer = window.setTimeout(() => {
+      if (!wsConnectedRef.current && !webSerialActiveRef.current) {
+        sim.start();
+        pushLocalAudit(
+          'INFO',
+          'SYSTEM',
+          'Browser standalone 50 Hz neural DSP active (connect ESP32 via Direct Web Serial for live hardware).',
+        );
+      }
+    }, 650);
+
+    return () => {
+      window.clearTimeout(bootTimer);
+      sim.stop();
+      haptic.haltAll();
+    };
+  }, [pushFrameToRingAndUi, pushLocalAudit]);
+
   useEffect(() => {
     const client = new SenseWsClient({
       onStatusChange: (connected) => {
+        wsConnectedRef.current = connected;
         setWsConnected(connected);
+        if (connected) {
+          clientSimRef.current?.stop();
+        } else if (!webSerialActiveRef.current) {
+          clientSimRef.current?.start();
+        }
       },
       onMessage: (msg: WsEnvelope) => {
         switch (msg.type) {
           case 'init_snapshot': {
             setConfig(msg.payload.config);
+            clientDspRef.current?.updateConfig(msg.payload.config);
             setConnectionStatus(msg.payload.connectionStatus);
             setCalibration(msg.payload.calibration);
+            clientDspRef.current?.setCalibration(msg.payload.calibration);
             setActiveSession(msg.payload.activeSession);
             setEstopActive(Boolean(msg.payload.estopActive));
             setActivePreset(msg.payload.activePreset);
@@ -322,6 +424,7 @@ export const SenseProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }
           case 'config_updated': {
             setConfig(msg.payload);
+            clientDspRef.current?.updateConfig(msg.payload);
             break;
           }
           case 'session_status': {
@@ -349,79 +452,73 @@ export const SenseProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         setWebSerialActive(connected);
         setWebSerialInfo(info ?? null);
         setWebSerialError(error ?? null);
+
+        if (connected) {
+          clientSimRef.current?.stop();
+          clientDspRef.current?.resetFilterHistory();
+          setConnectionStatus((prev) => ({
+            ...prev,
+            mode: 'LIVE_SERIAL',
+            rxRateHz: 0,
+            error: undefined,
+          }));
+          pushLocalAudit('SUCCESS', 'HARDWARE', info ?? 'Direct Web Serial connected.');
+        } else {
+          setConnectionStatus((prev) => ({
+            ...prev,
+            mode: wsConnectedRef.current ? prev.mode : 'SIMULATOR',
+            rxRateHz: 0,
+          }));
+          if (!wsConnectedRef.current) {
+            clientSimRef.current?.start();
+          }
+        }
+      },
+      onRawLine: (rawLine: string) => {
+        setWebSerialPreviewLines((prev) => [rawLine, ...prev].slice(0, 12));
+      },
+      onRxRate: (hz: number) => {
+        if (webSerialActiveRef.current) {
+          setConnectionStatus((prev) => (prev.rxRateHz === hz ? prev : { ...prev, rxRateHz: hz }));
+        }
       },
       onBands: (bands: BandValues, rawLine: string, esiMv?: number) => {
-        setWebSerialPreviewLines((prev) => [rawLine, ...prev].slice(0, 12));
-        const cfg = configRef.current;
-        const cal = calibrationRef.current;
-        const total = Math.max(1e-3, bands.delta + bands.alpha + bands.beta + bands.gamma);
-        const liveEsi = esiMv ?? 2.4;
-        const nlmsFrozen = liveEsi > 80;
-        const focus = Math.min(
-          100,
-          Math.max(5, (bands.beta / (bands.alpha + bands.delta + 1e-3) / 2.2) * 100),
-        );
-        const fatigue = Math.min(
-          100,
-          Math.max(4, (((bands.delta + 0.8 * bands.alpha) / (bands.beta + 1e-3) - 0.55) / 5.2) * 100),
-        );
-        const amr = Number((bands.alpha / Math.max(1, cal.baselineAlpha)).toFixed(2));
-        localSeqRef.current += 1;
-
-        const frame: TelemetryFrame = {
+        const dsp = clientDspRef.current;
+        if (!dsp) return;
+        const frame = dsp.processSample({
           timestamp: Date.now(),
-          seq: localSeqRef.current,
           source: 'WEB_SERIAL',
           raw: bands,
-          clean: bands,
-          bandPct: {
-            delta: Number(((bands.delta / total) * 100).toFixed(1)),
-            alpha: Number(((bands.alpha / total) * 100).toFixed(1)),
-            beta: Number(((bands.beta / total) * 100).toFixed(1)),
-            gamma: Number(((bands.gamma / total) * 100).toFixed(1)),
-          },
-          esiMv: liveEsi,
+          esiMv,
           esiMode: esiMv !== undefined ? 'SIMULATED_1KHZ_DRL' : 'ALPHA_ESTIMATED',
-          nlmsScale: nlmsFrozen ? 0 : liveEsi > 10 ? 10 : 1,
-          nlmsMu: nlmsFrozen ? 0 : liveEsi > 10 ? 0.6 : 0.06,
-          nlmsState: nlmsFrozen ? 'FROZEN' : liveEsi > 10 ? 'HIGH_SUPPRESSION' : 'NOMINAL',
-          nlmsFrozen,
-          hampelReplacedPct: 0.0,
-          attenuationDb: 0,
-          attenuationPct: 0,
-          focusScore: Number(focus.toFixed(1)),
-          fatigueIndex: Number(fatigue.toFixed(1)),
-          amr,
-          state: estopRef.current
-            ? 'EMERGENCY_STOP'
-            : nlmsFrozen
-              ? 'ARTIFACT_FREEZE'
-              : bands.beta >= cfg.betaThreshold
-                ? 'SMR_INTENT_TRIGGERED'
-                : 'NOMINAL',
-          latencyMs: cfg.lraMode ? 9.4 : 38.2,
-          hapticNodes: DEFAULT_NODES,
-          esp32D2: bands.beta >= cfg.betaThreshold,
-          esp32D25: bands.beta >= cfg.betaThreshold,
-        };
+        });
+        setConnectionStatus((prev) => ({
+          ...prev,
+          mode: 'LIVE_SERIAL',
+          lastRawLine: rawLine,
+        }));
         pushFrameToRingAndUi(frame);
       },
     });
 
     webSerialRef.current = bridge;
     return () => {
-      void bridge.disconnect();
+      void bridge.disconnect(true);
     };
-  }, [pushFrameToRingAndUi]);
+  }, [pushFrameToRingAndUi, pushLocalAudit]);
 
   const updateConfig = useCallback(
     async (patch: Partial<SystemConfig>) => {
       setConfig((prev) => ({ ...prev, ...patch }));
+      clientDspRef.current?.updateConfig(patch);
+      if (!wsConnectedRef.current) return;
       try {
         const updated = await apiClient.updateConfig(patch);
         setConfig(updated);
       } catch (err) {
-        addToast('error', `Config update failed: ${err instanceof Error ? err.message : String(err)}`);
+        if (wsConnectedRef.current) {
+          addToast('error', `Config update failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
     },
     [addToast],
@@ -429,6 +526,20 @@ export const SenseProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const setMode = useCallback(
     async (mode: 'SIMULATOR' | 'LIVE_SERIAL') => {
+      if (!wsConnectedRef.current) {
+        if (mode === 'SIMULATOR' && webSerialActiveRef.current && webSerialRef.current) {
+          await webSerialRef.current.disconnect();
+        }
+        setConnectionStatus((prev) => ({
+          ...prev,
+          mode: mode === 'LIVE_SERIAL' && webSerialActiveRef.current ? 'LIVE_SERIAL' : 'SIMULATOR',
+        }));
+        if (mode === 'SIMULATOR' && !webSerialActiveRef.current) {
+          clientSimRef.current?.start();
+        }
+        return;
+      }
+
       try {
         const res = await apiClient.setMode(mode);
         setConnectionStatus(res.status);
@@ -441,11 +552,15 @@ export const SenseProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const injectSimulator = useCallback(
     async (preset: SimulatorPreset, durationSec = 10) => {
+      setActivePreset(preset);
+      clientSimRef.current?.injectPreset(preset, durationSec);
+      if (!wsConnectedRef.current) return;
       try {
-        setActivePreset(preset);
         await apiClient.injectSimulator(preset, durationSec);
       } catch (err) {
-        addToast('error', `Simulator injection failed: ${err instanceof Error ? err.message : String(err)}`);
+        if (wsConnectedRef.current) {
+          addToast('error', `Simulator injection failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
     },
     [addToast],
@@ -457,10 +572,16 @@ export const SenseProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         void webSerialRef.current.sendCommand(`ZONE:${zone}:${intensity}`);
         void webSerialRef.current.sendCommand('HAPTIC:1');
       }
+      if (!wsConnectedRef.current) {
+        clientHapticRef.current?.triggerNode(zone, intensity, durationMs);
+        return;
+      }
       try {
         await apiClient.triggerHapticNode(zone, intensity, durationMs);
       } catch (err) {
-        addToast('error', `Haptic trigger failed: ${err instanceof Error ? err.message : String(err)}`);
+        if (wsConnectedRef.current) {
+          addToast('error', `Haptic trigger failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
     },
     [addToast],
@@ -477,10 +598,20 @@ export const SenseProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         };
         void webSerialRef.current.sendCommand(cmdMap[pattern]);
       }
+      if (!wsConnectedRef.current) {
+        if (pattern === 'DIRECTIONAL_HAZARD') {
+          clientDspRef.current?.triggerHazardAlert(angleDeg, 1500);
+        } else {
+          clientHapticRef.current?.triggerPattern(pattern, angleDeg);
+        }
+        return;
+      }
       try {
         await apiClient.triggerHapticPattern(pattern, angleDeg);
       } catch (err) {
-        addToast('error', `Pattern trigger failed: ${err instanceof Error ? err.message : String(err)}`);
+        if (wsConnectedRef.current) {
+          addToast('error', `Pattern trigger failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
     },
     [addToast],
@@ -492,9 +623,27 @@ export const SenseProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         void webSerialRef.current.sendCommand('PATTERN:STOP');
         void webSerialRef.current.sendCommand('HAPTIC:0');
       }
+      clientHapticRef.current?.setEstop(active);
+      setEstopActive(active);
+
+      if (!wsConnectedRef.current) {
+        pushLocalAudit(
+          active ? 'CRITICAL' : 'INFO',
+          'SAFETY',
+          active
+            ? 'EMERGENCY STOP engaged — all 8 LRA belt nodes and ESP32 D25 output halted.'
+            : 'EMERGENCY STOP released — haptic actuation bus re-armed.',
+          { estopActive: active },
+        );
+        addToast(
+          active ? 'error' : 'info',
+          active ? 'E-STOP engaged — haptic bus halted' : 'E-STOP released — armed',
+        );
+        return;
+      }
+
       try {
         await apiClient.setEstop(active);
-        setEstopActive(active);
         addToast(
           active ? 'error' : 'info',
           active ? 'E-STOP engaged — haptic bus halted' : 'E-STOP released — armed',
@@ -503,10 +652,14 @@ export const SenseProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         addToast('error', `E-STOP command failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [addToast],
+    [addToast, pushLocalAudit],
   );
 
   const startCalibration = useCallback(async () => {
+    if (!wsConnectedRef.current) {
+      clientDspRef.current?.startCalibration();
+      return;
+    }
     try {
       await apiClient.startCalibration();
     } catch (err) {
@@ -516,6 +669,30 @@ export const SenseProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const toggleRecording = useCallback(
     async (scenarioId?: ScenarioId) => {
+      if (!wsConnectedRef.current) {
+        if (clientArchiveStore.getActiveState().recording) {
+          const summary = clientArchiveStore.stopSession();
+          setActiveSession(clientArchiveStore.getActiveState());
+          if (summary) {
+            addToast('success', `Session saved in browser · ${summary.sampleCount} frames`, {
+              label: 'Open in Archive →',
+              onClick: () => {
+                setInstrumentTab('archive');
+                archiveOpenerRef.current?.();
+              },
+            });
+          }
+        } else {
+          const state = clientArchiveStore.startSession(
+            scenarioId ?? configRef.current.scenarioId,
+            'OP-01',
+          );
+          setActiveSession(state);
+          addToast('info', 'Recording live telemetry to browser archive');
+        }
+        return;
+      }
+
       try {
         if (activeSession.recording) {
           const res = await apiClient.stopSession();

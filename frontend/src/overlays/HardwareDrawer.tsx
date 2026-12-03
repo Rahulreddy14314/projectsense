@@ -10,6 +10,7 @@ export const HardwareDrawer: React.FC = () => {
     hardwareModalOpen,
     setHardwareModalOpen,
     connectionStatus,
+    wsConnected,
     webSerialActive,
     webSerialInfo,
     webSerialError,
@@ -19,7 +20,10 @@ export const HardwareDrawer: React.FC = () => {
     addToast,
   } = useSense();
 
-  const [tab, setTab] = useState<'backend' | 'webserial'>('backend');
+  const [tab, setTab] = useState<'backend' | 'webserial'>(() =>
+    !wsConnected && WebSerialBridge.isSupported() ? 'webserial' : 'backend',
+  );
+  const [backendReachable, setBackendReachable] = useState<boolean>(wsConnected);
   const [ports, setPorts] = useState<SerialPortInfo[]>([]);
   const [serialAvailable, setSerialAvailable] = useState(true);
   const [selectedPort, setSelectedPort] = useState('');
@@ -33,6 +37,7 @@ export const HardwareDrawer: React.FC = () => {
     setLocalError(null);
     try {
       const res = await apiClient.getPorts();
+      setBackendReachable(true);
       setSerialAvailable(res.serialAvailable);
       setPorts(res.ports);
       if (res.ports.length > 0) {
@@ -40,11 +45,24 @@ export const HardwareDrawer: React.FC = () => {
         setSelectedPort((prev) => prev || esp.path);
       }
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Failed to scan serial ports');
+      const msg = err instanceof Error ? err.message : 'Failed to scan serial ports';
+      const isStaticHost =
+        msg.includes('404') || msg.toLowerCase().includes('failed to fetch') || !wsConnected;
+      if (isStaticHost) {
+        setBackendReachable(false);
+        setPorts([]);
+        setLocalError(null);
+        if (WebSerialBridge.isSupported()) {
+          setTab('webserial');
+        }
+      } else {
+        setBackendReachable(true);
+        setLocalError(msg);
+      }
     } finally {
       setLoadingPorts(false);
     }
-  }, []);
+  }, [wsConnected]);
 
   useEffect(() => {
     if (hardwareModalOpen) {
@@ -167,105 +185,127 @@ export const HardwareDrawer: React.FC = () => {
                 </div>
               </div>
 
-              {!serialAvailable && (
-                <div className="p-3 border border-[#E85D2A] text-sm text-[#E85D2A]">
-                  Node SerialPort driver unavailable on this host. Use Direct Web Serial or Lab
-                  Simulator.
-                </div>
-              )}
-
-              {ports.length === 0 ? (
-                <div className="p-5 border border-[rgba(242,239,233,0.14)] text-sm text-[#B5B0A6] space-y-2">
-                  <div>No USB-Serial COM ports detected.</div>
-                  <div className="text-[#9C988F]">
-                    Verify a data-capable Micro-USB cable (not charge-only) and CP210x / CH340
-                    drivers.
+              {!backendReachable ? (
+                <div className="p-4 border border-[rgba(242,239,233,0.18)] text-sm text-[#B5B0A6] space-y-3">
+                  <div>
+                    Local Node COM bridge not detected on this host. On hosted HTTPS sites like{' '}
+                    <span className="text-[#F2EFE9]">projectsense.vercel.app</span>, browsers cannot
+                    reach a server-side COM daemon — connect directly over USB using{' '}
+                    <span className="text-[#F2EFE9]">Direct Web Serial</span> instead.
                   </div>
-                </div>
-              ) : (
-                <div className="divide-y divide-[rgba(242,239,233,0.12)] border-t border-b border-[rgba(242,239,233,0.14)] max-h-44 overflow-y-auto">
-                  {ports.map((p) => {
-                    const selected = selectedPort === p.path;
-                    return (
-                      <button
-                        key={p.path}
-                        type="button"
-                        onClick={() => setSelectedPort(p.path)}
-                        className={`w-full text-left py-3 px-2 transition-colors ${
-                          selected ? 'bg-[#0A0A09]' : 'hover:bg-[#0A0A09]/60'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between mono-index">
-                          <span className="text-[#F2EFE9]">{p.path}</span>
-                          {p.isLikelyEsp32 && (
-                            <span className="text-[#B8F135]">CP210X / ESP32</span>
-                          )}
-                        </div>
-                        <div className="text-sm text-[#B5B0A6] mt-1 truncate">
-                          {p.friendlyName || p.manufacturer || 'Serial Device'}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-
-              {(localError || connectionStatus.error) && (
-                <div className="p-3 border border-[#E85D2A] text-sm text-[#E85D2A] space-y-1">
-                  <div>{localError || connectionStatus.error}</div>
-                  <div className="text-[#B5B0A6]">
-                    Close Arduino IDE Serial Monitor/Plotter, check for a data-capable USB cable, or
-                    reconnect the unplugged ESP32.
-                  </div>
-                </div>
-              )}
-
-              <div className="border-t border-b border-[rgba(242,239,233,0.14)] py-3">
-                <div className="flex items-center justify-between mono-index text-[#9C988F] mb-2">
-                  <span>RAW UART PREVIEW (LAST 12 LINES)</span>
-                  <span className={connectionStatus.serialConnected ? 'text-[#B8F135]' : ''}>
-                    {connectionStatus.serialConnected
-                      ? `${connectionStatus.portPath} · ${connectionStatus.rxRateHz} HZ`
-                      : 'IDLE'}
-                  </span>
-                </div>
-                <div className="h-28 overflow-y-auto font-mono text-xs text-[#56CFE1] space-y-0.5">
-                  {rawLines.length === 0 ? (
-                    <div className="text-[#9C988F]">
-                      {connectionStatus.lastRawLine ||
-                        'Awaiting Delta:..,Alpha:..,Beta:..,Gamma:.. lines'}
-                    </div>
-                  ) : (
-                    rawLines.map((line, i) => (
-                      <div key={i} className="truncate">
-                        {line}
-                      </div>
-                    ))
+                  {WebSerialBridge.isSupported() && (
+                    <button
+                      type="button"
+                      onClick={() => setTab('webserial')}
+                      className="mono-index px-3 py-1.5 rounded-[2px] border border-[#F2EFE9] text-[#F2EFE9]"
+                    >
+                      OPEN DIRECT WEB SERIAL →
+                    </button>
                   )}
                 </div>
-              </div>
+              ) : (
+                <>
+                  {!serialAvailable && (
+                    <div className="p-3 border border-[#E85D2A] text-sm text-[#E85D2A]">
+                      Node SerialPort driver unavailable on this host. Use Direct Web Serial or Lab
+                      Simulator.
+                    </div>
+                  )}
 
-              <div className="flex justify-end gap-3 mono-index">
-                {connectionStatus.serialConnected ? (
-                  <button
-                    type="button"
-                    disabled={connecting}
-                    onClick={() => void handleDisconnect()}
-                    className="px-4 py-2 rounded-[2px] border border-[#E85D2A] text-[#E85D2A]"
-                  >
-                    DISCONNECT {connectionStatus.portPath}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={!selectedPort || connecting}
-                    onClick={() => void handleConnect()}
-                    className="px-4 py-2 rounded-[2px] border border-[#F2EFE9] text-[#F2EFE9] disabled:opacity-35"
-                  >
-                    {connecting ? 'CONNECTING...' : `CONNECT ${selectedPort || 'PORT'}`}
-                  </button>
-                )}
-              </div>
+                  {ports.length === 0 ? (
+                    <div className="p-5 border border-[rgba(242,239,233,0.14)] text-sm text-[#B5B0A6] space-y-2">
+                      <div>No USB-Serial COM ports detected.</div>
+                      <div className="text-[#9C988F]">
+                        Verify a data-capable Micro-USB cable (not charge-only) and CP210x / CH340
+                        drivers.
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-[rgba(242,239,233,0.12)] border-t border-b border-[rgba(242,239,233,0.14)] max-h-44 overflow-y-auto">
+                      {ports.map((p) => {
+                        const selected = selectedPort === p.path;
+                        return (
+                          <button
+                            key={p.path}
+                            type="button"
+                            onClick={() => setSelectedPort(p.path)}
+                            className={`w-full text-left py-3 px-2 transition-colors ${
+                              selected ? 'bg-[#0A0A09]' : 'hover:bg-[#0A0A09]/60'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between mono-index">
+                              <span className="text-[#F2EFE9]">{p.path}</span>
+                              {p.isLikelyEsp32 && (
+                                <span className="text-[#B8F135]">CP210X / ESP32</span>
+                              )}
+                            </div>
+                            <div className="text-sm text-[#B5B0A6] mt-1 truncate">
+                              {p.friendlyName || p.manufacturer || 'Serial Device'}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {(localError || connectionStatus.error) && (
+                    <div className="p-3 border border-[#E85D2A] text-sm text-[#E85D2A] space-y-1">
+                      <div>{localError || connectionStatus.error}</div>
+                      <div className="text-[#B5B0A6]">
+                        Close Arduino IDE Serial Monitor/Plotter, check for a data-capable USB cable,
+                        or reconnect the unplugged ESP32.
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="border-t border-b border-[rgba(242,239,233,0.14)] py-3">
+                    <div className="flex items-center justify-between mono-index text-[#9C988F] mb-2">
+                      <span>RAW UART PREVIEW (LAST 12 LINES)</span>
+                      <span className={connectionStatus.serialConnected ? 'text-[#B8F135]' : ''}>
+                        {connectionStatus.serialConnected
+                          ? `${connectionStatus.portPath} · ${connectionStatus.rxRateHz} HZ`
+                          : 'IDLE'}
+                      </span>
+                    </div>
+                    <div className="h-28 overflow-y-auto font-mono text-xs text-[#56CFE1] space-y-0.5">
+                      {rawLines.length === 0 ? (
+                        <div className="text-[#9C988F]">
+                          {connectionStatus.lastRawLine ||
+                            'Awaiting Delta:..,Alpha:..,Beta:..,Gamma:.. lines'}
+                        </div>
+                      ) : (
+                        rawLines.map((line, i) => (
+                          <div key={i} className="truncate">
+                            {line}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex justify-end gap-3 mono-index">
+                    {connectionStatus.serialConnected ? (
+                      <button
+                        type="button"
+                        disabled={connecting}
+                        onClick={() => void handleDisconnect()}
+                        className="px-4 py-2 rounded-[2px] border border-[#E85D2A] text-[#E85D2A]"
+                      >
+                        DISCONNECT {connectionStatus.portPath}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={!selectedPort || connecting}
+                        onClick={() => void handleConnect()}
+                        className="px-4 py-2 rounded-[2px] border border-[#F2EFE9] text-[#F2EFE9] disabled:opacity-35"
+                      >
+                        {connecting ? 'CONNECTING...' : `CONNECT ${selectedPort || 'PORT'}`}
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
             </>
           ) : (
             <div className="space-y-4">
@@ -275,30 +315,59 @@ export const HardwareDrawer: React.FC = () => {
                 </div>
               ) : (
                 <>
+                  <div className="flex items-center justify-between gap-3 mono-index">
+                    <span className="text-[#B5B0A6]">USB-UART BAUD</span>
+                    <select
+                      aria-label="Web Serial baud rate"
+                      value={baudRate}
+                      onChange={(e) => setBaudRate(Number(e.target.value))}
+                      className="bg-[#0A0A09] border border-[rgba(242,239,233,0.2)] rounded-[2px] px-2 py-1 text-[#F2EFE9]"
+                    >
+                      <option value={115200}>115200</option>
+                      <option value={230400}>230400</option>
+                      <option value={9600}>9600</option>
+                    </select>
+                  </div>
+
                   <p className="text-sm text-[#B5B0A6] leading-relaxed">
-                    Connects directly from browser to ESP32 at 115200 baud. Close Arduino IDE Serial
-                    Monitor/Plotter first to avoid port locks.
+                    Connects directly from browser to your ESP32 CP210x / CH340 port at {baudRate}{' '}
+                    baud. Close Arduino IDE Serial Monitor/Plotter first to avoid port locks.
                   </p>
+                  <div className="mono-index text-[#9C988F]">
+                    PARSES: Delta:..,Alpha:..,Beta:..,Gamma:.. · JSON · 4-COL CSV · RAW ADC
+                  </div>
+
                   {webSerialError && (
                     <div className="p-3 border border-[#E85D2A] text-sm text-[#E85D2A]">
                       {webSerialError}
                     </div>
                   )}
                   {webSerialActive && (
-                    <div className="p-3 border border-[rgba(242,239,233,0.28)] mono-index text-[#B8F135]">
-                      {webSerialInfo || 'WEB SERIAL ACTIVE'}
+                    <div className="p-3 border border-[rgba(242,239,233,0.28)] mono-index flex items-center justify-between gap-2 text-[#B8F135]">
+                      <span>{webSerialInfo || 'WEB SERIAL ACTIVE'}</span>
+                      <span>RX {connectionStatus.rxRateHz} HZ</span>
                     </div>
                   )}
-                  <div className="h-28 overflow-y-auto border-t border-b border-[rgba(242,239,233,0.14)] py-2 font-mono text-xs text-[#56CFE1]">
-                    {webSerialPreviewLines.length === 0 ? (
-                      <span className="text-[#9C988F]">No Web Serial lines yet.</span>
-                    ) : (
-                      webSerialPreviewLines.slice(0, 12).map((l, idx) => (
-                        <div key={idx} className="truncate">
-                          {l}
-                        </div>
-                      ))
-                    )}
+                  <div className="border-t border-b border-[rgba(242,239,233,0.14)] py-2">
+                    <div className="flex items-center justify-between mono-index text-[#9C988F] mb-1.5">
+                      <span>RAW UART PREVIEW (LAST 12 LINES)</span>
+                      <span className={webSerialActive ? 'text-[#B8F135]' : ''}>
+                        {webSerialActive ? `${connectionStatus.rxRateHz} HZ` : 'IDLE'}
+                      </span>
+                    </div>
+                    <div className="h-28 overflow-y-auto font-mono text-xs text-[#56CFE1] space-y-0.5">
+                      {webSerialPreviewLines.length === 0 ? (
+                        <span className="text-[#9C988F]">
+                          Click CONNECT WEB SERIAL below and choose USB Serial / CP210x port.
+                        </span>
+                      ) : (
+                        webSerialPreviewLines.slice(0, 12).map((l, idx) => (
+                          <div key={idx} className="truncate">
+                            {l}
+                          </div>
+                        ))
+                      )}
+                    </div>
                   </div>
                   <div className="flex justify-end mono-index">
                     {webSerialActive ? (
@@ -313,7 +382,7 @@ export const HardwareDrawer: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => void connectWebSerial(baudRate)}
-                        className="px-4 py-2 rounded-[2px] border border-[#F2EFE9] text-[#F2EFE9]"
+                        className="px-4 py-2 rounded-[2px] border border-[#F2EFE9] text-[#F2EFE9] hover:bg-[#F2EFE9] hover:text-[#0A0A09] transition-colors"
                       >
                         CONNECT WEB SERIAL
                       </button>

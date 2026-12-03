@@ -10,6 +10,7 @@ import { OscilloscopeCanvas } from '../instrument/OscilloscopeCanvas';
 import { ReplayCanvas } from '../instrument/ReplayCanvas';
 import { StateReadout } from '../instrument/StateReadout';
 import { apiClient } from '../services/apiClient';
+import { clientArchiveStore } from '../services/clientDsp';
 import { SessionDetail, SessionSummary, SimulatorPreset } from '../types/sense';
 
 const ARTIFACT_BENCHMARKS: Array<{
@@ -28,6 +29,7 @@ export const LiveInstrument: React.FC = () => {
     instrumentTab,
     setInstrumentTab,
     connectionStatus,
+    wsConnected,
     webSerialActive,
     setMode,
     setHardwareModalOpen,
@@ -85,21 +87,37 @@ export const LiveInstrument: React.FC = () => {
   const [speed, setSpeed] = useState<0.5 | 1 | 2 | 4>(1);
 
   const loadSessions = useCallback(async () => {
-    try {
-      const res = await apiClient.listSessions();
-      setSessions(res.sessions);
-      if (res.sessions.length > 0) {
+    if (!wsConnected) {
+      const localList = clientArchiveStore.listSummaries();
+      setSessions(localList);
+      if (localList.length > 0) {
         setSelectedId((prev) =>
-          prev && res.sessions.some((s) => s.id === prev) ? prev : res.sessions[0].id,
+          prev && localList.some((s) => s.id === prev) ? prev : localList[0].id,
         );
       } else {
         setSelectedId(null);
         setDetail(null);
       }
-    } catch (err) {
-      addToast('error', `Failed to load archive: ${err instanceof Error ? err.message : String(err)}`);
+      return;
     }
-  }, [addToast]);
+    try {
+      const res = await apiClient.listSessions();
+      const combined = [...clientArchiveStore.listSummaries(), ...res.sessions];
+      setSessions(combined);
+      if (combined.length > 0) {
+        setSelectedId((prev) =>
+          prev && combined.some((s) => s.id === prev) ? prev : combined[0].id,
+        );
+      } else {
+        setSelectedId(null);
+        setDetail(null);
+      }
+    } catch {
+      const localList = clientArchiveStore.listSummaries();
+      setSessions(localList);
+      setSelectedId(localList[0]?.id ?? null);
+    }
+  }, [wsConnected]);
 
   useEffect(() => {
     if (instrumentTab === 'archive') {
@@ -112,6 +130,13 @@ export const LiveInstrument: React.FC = () => {
     let cancelled = false;
     setPlaying(false);
     setPlayIndex(0);
+
+    const localDetail = clientArchiveStore.getDetail(selectedId);
+    if (localDetail || !wsConnected) {
+      setDetail(localDetail);
+      return;
+    }
+
     apiClient
       .getSessionDetail(selectedId)
       .then((res) => {
@@ -128,7 +153,7 @@ export const LiveInstrument: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [instrumentTab, selectedId, addToast]);
+  }, [instrumentTab, selectedId, wsConnected, addToast]);
 
   useEffect(() => {
     if (!playing || !detail || detail.telemetry.length === 0) return;
@@ -159,6 +184,12 @@ export const LiveInstrument: React.FC = () => {
   }, [detail]);
 
   const handleDelete = async (id: string) => {
+    if (clientArchiveStore.deleteSession(id)) {
+      setConfirmDeleteId(null);
+      addToast('info', 'Session removed');
+      await loadSessions();
+      return;
+    }
     try {
       await apiClient.deleteSession(id);
       setConfirmDeleteId(null);
@@ -170,12 +201,16 @@ export const LiveInstrument: React.FC = () => {
   };
 
   const triggerDownload = (id: string, format: 'csv' | 'json') => {
+    const localBlobUrl = clientArchiveStore.buildDownloadUrl(id, format);
     const link = document.createElement('a');
-    link.href = apiClient.getExportUrl(id, format);
+    link.href = localBlobUrl ?? apiClient.getExportUrl(id, format);
     link.download = `${id}.${format}`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    if (localBlobUrl) {
+      window.setTimeout(() => URL.revokeObjectURL(localBlobUrl), 1000);
+    }
   };
 
   const isLive = connectionStatus.mode === 'LIVE_SERIAL' || webSerialActive;
@@ -184,7 +219,7 @@ export const LiveInstrument: React.FC = () => {
   const statusText = isLive
     ? connectionStatus.serialConnected
       ? `${connectionStatus.portPath ?? 'ESP32'} · ${connectionStatus.baudRate} · RX ${connectionStatus.rxRateHz} HZ`
-      : 'WEB SERIAL · 115200'
+      : `WEB SERIAL · RX ${connectionStatus.rxRateHz} HZ`
     : 'SIMULATOR';
 
   return (
