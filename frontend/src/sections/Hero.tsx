@@ -170,7 +170,15 @@ export const Hero: React.FC<HeroProps> = ({ onSkipToInstrument }) => {
 
       <div ref={textRef} className="relative z-10 flex flex-col flex-1 justify-between">
         <div className="hero-reveal mono-index text-[#B5B0A6]">
-          KRITHAM LABS — HYDERABAD // NEURAL-HAPTIC INTERACTION LAYER
+          <a
+            href="https://kritamlabs.vercel.app"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="hover:text-[#F2EFE9] hover:underline underline-offset-4 transition-colors"
+          >
+            KRITHAM LABS
+          </a>{' '}
+          — HYDERABAD // NEURAL-HAPTIC INTERACTION LAYER
         </div>
 
         <div className="my-auto py-12 grid grid-cols-1 lg:grid-cols-12 gap-12 items-center">

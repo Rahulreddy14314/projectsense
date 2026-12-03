@@ -182,20 +182,30 @@ const ScrollExperience: React.FC = () => {
         data-light="false"
         className="floating-pill flex items-center gap-3.5"
       >
-        {/* 1. Plain Text Wordmark + 12px superscript */}
-        <a
-          href="#act-00"
-          onClick={(e) => {
-            e.preventDefault();
-            scrollTo('#act-00', 1.1);
-          }}
-          className="inline-flex items-baseline gap-1.5 whitespace-nowrap shrink-0"
-        >
-          <span className="font-display text-[20px] leading-none tracking-[-0.02em]">
+        {/* 1. Plain Text Wordmark + clickable 12px KRITHAM LABS superscript */}
+        <div className="inline-flex items-baseline gap-1.5 whitespace-nowrap shrink-0">
+          <a
+            href="#act-00"
+            onClick={(e) => {
+              e.preventDefault();
+              scrollTo('#act-00', 1.1);
+            }}
+            className="font-display text-[20px] leading-none tracking-[-0.02em]"
+          >
             PROJECT SENSE
-          </span>
-          <sup className="mono-index opacity-75">KRITHAM LABS</sup>
-        </a>
+          </a>
+          <sup className="mono-index opacity-75 hover:opacity-100 transition-opacity">
+            <a
+              href="https://kritamlabs.vercel.app"
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="Visit Kritham Labs website"
+              className="hover:underline underline-offset-4"
+            >
+              KRITHAM LABS
+            </a>
+          </sup>
+        </div>
 
         {/* 2. 1px vertical divider, 16px tall */}
         <span aria-hidden="true" className="hidden md:inline-block w-px h-4 bg-current opacity-20 shrink-0" />

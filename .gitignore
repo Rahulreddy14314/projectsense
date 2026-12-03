@@ -10,3 +10,9 @@ dist/
 .env
 backend/data/
 *.log
+
+node_modules/
+dist/
+.env
+backend/data/
+*.log

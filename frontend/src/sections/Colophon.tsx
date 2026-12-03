@@ -25,7 +25,17 @@ export const Colophon: React.FC<ColophonProps> = ({ onTop }) => {
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 mono-index">
-        <div className="text-[#B5B0A6]">KRITHAM LABS · HYDERABAD</div>
+        <div className="text-[#B5B0A6]">
+          <a
+            href="https://kritamlabs.vercel.app"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="hover:text-[#F2EFE9] hover:underline underline-offset-4 transition-colors"
+          >
+            KRITHAM LABS
+          </a>{' '}
+          · HYDERABAD
+        </div>
         <div className="text-[#9C988F]">
           DESIGNED WITH REFERENCE TO IEC 60601-1 · CERTIFICATION PLANNED
         </div>

@@ -64,7 +64,17 @@ export const PresentationMode: React.FC = () => {
 
       {/* Bottom Strip */}
       <div className="pt-4 mt-6 border-t border-[rgba(242,239,233,0.12)] flex flex-wrap items-center justify-between gap-4 mono-index text-[#9C988F]">
-        <span>KRITHAM LABS // PROJECT SENSE // CLOSED-LOOP &lt; 25 MS</span>
+        <span>
+          <a
+            href="https://kritamlabs.vercel.app"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="hover:text-[#F2EFE9] hover:underline underline-offset-4 transition-colors"
+          >
+            KRITHAM LABS
+          </a>{' '}
+          // PROJECT SENSE // CLOSED-LOOP &lt; 25 MS
+        </span>
         <span>LATENCY {(latestFrame?.latencyMs ?? 8.6).toFixed(1)} MS</span>
       </div>
     </div>
